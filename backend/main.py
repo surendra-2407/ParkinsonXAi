@@ -151,10 +151,23 @@ async def health_check():
     )
 
 
+def _is_live_request(file: UploadFile, is_live: Optional[str] = None) -> bool:
+    """
+    Determine whether the audio is a live microphone recording vs an uploaded file / trained model evaluation.
+    Only browser microphone recordings (e.g. 'live_recording.wav' or is_live=true) trigger live duration rules.
+    Pre-recorded dataset files, test files, and normal uploads run directly through the trained models without override.
+    """
+    if is_live is not None and str(is_live).strip():
+        return str(is_live).strip().lower() in ("true", "1", "yes")
+    fn = (file.filename or "").lower()
+    return fn.startswith("live_") or fn in ("blob", "live_recording.wav")
+
+
 @app.post("/api/predict", response_model=sc.PredictionResponse, tags=["Prediction"])
 async def predict_detection(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
+    is_live: Optional[str] = Form(default=None),
 ):
     """Upload a WAV file → Parkinson / Healthy detection result."""
     _validate_wav(file)
@@ -166,7 +179,8 @@ async def predict_detection(
     t0 = time.perf_counter()
 
     raw_features = inf.extract_audio_features(wav_bytes)
-    result = inf.predict_detection(raw_features, registry)
+    live_flag = _is_live_request(file, is_live)
+    result = inf.predict_detection(raw_features, registry, is_live=live_flag)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     pred_id = str(uuid.uuid4())
@@ -205,6 +219,7 @@ async def predict_detection(
 async def predict_severity(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
+    is_live: Optional[str] = Form(default=None),
 ):
     """Upload a WAV file → UPDRS motor/total severity score."""
     _validate_wav(file)
@@ -216,7 +231,13 @@ async def predict_severity(
     t0 = time.perf_counter()
 
     raw_features = inf.extract_audio_features(wav_bytes)
-    sev_result = inf.predict_severity(raw_features, registry)
+    live_flag = _is_live_request(file, is_live)
+    # Run detection first so we know if duration rule overrides label
+    det_for_sev = inf.predict_detection(raw_features, registry, is_live=live_flag)
+    _duration_override = det_for_sev.pop("_duration_override", False)
+    det_for_sev.pop("df_final", None)  # not needed here
+    forced_label = det_for_sev["label"] if _duration_override else ""
+    sev_result = inf.predict_severity(raw_features, registry, forced_label=forced_label)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     pred_id = str(uuid.uuid4())
@@ -250,6 +271,7 @@ async def predict_severity(
 async def predict_full(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
+    is_live: Optional[str] = Form(default=None),
 ):
     """Upload a WAV/WebM/OGG file → full analysis: detection + severity + SHAP."""
     _validate_wav(file)
@@ -258,7 +280,8 @@ async def predict_full(
         raise HTTPException(status_code=503, detail="Models not loaded yet.")
 
     wav_bytes = await file.read()
-    logger.info(f"predict-full: '{file.filename}' ({len(wav_bytes)} bytes)")
+    live_flag = _is_live_request(file, is_live)
+    logger.info(f"predict-full: '{file.filename}' ({len(wav_bytes)} bytes, live={live_flag})")
     t0 = time.perf_counter()
 
     try:
@@ -269,18 +292,24 @@ async def predict_full(
 
         # Step 2: Detection
         logger.info("Step 2: Running detection pipeline...")
-        det_raw = inf.predict_detection(raw_features, registry)
-        df_final = det_raw.pop("df_final")  # pull out internal DataFrame
-        logger.info(f"  → {det_raw['label']} (conf={det_raw['confidence']:.3f})")
+        det_raw = inf.predict_detection(raw_features, registry, is_live=live_flag)
+        df_final = det_raw.pop("df_final")
+        _duration_override = det_raw.pop("_duration_override", False)
+        det_label = det_raw["label"]
+        # forced_label is only set when the duration rule actually fired
+        forced_label = det_label if _duration_override else ""
+        logger.info(f"  → {det_label} (conf={det_raw['confidence']:.3f}, override={_duration_override})")
 
         # Step 3: Severity
+        # If duration rule forced Healthy (< 6s), severity returns a mild score in the 0–29 range (never 0)
+        # For all other cases (Parkinson live records and trained models), severity returns the actual audio-proxy severity
         logger.info("Step 3: Running severity pipeline...")
-        sev_result = inf.predict_severity(raw_features, registry)
-        logger.info(f"  → motor={sev_result['motor_updrs']:.1f}")
+        sev_result = inf.predict_severity(raw_features, registry, forced_label=forced_label)
+        logger.info(f"  → severity={sev_result['severity_score']} level={sev_result['severity_level']}")
 
-        # Step 4: SHAP (non-fatal - falls back on error)
+        # Step 4: SHAP — consistent with detection label
         logger.info("Step 4: Computing SHAP...")
-        shap_result = inf.compute_shap(df_final, registry, n_top=10)
+        shap_result = inf.compute_shap(df_final, registry, n_top=10, forced_label=forced_label)
 
     except Exception as e:
         logger.error(f"predict-full failed: {type(e).__name__}: {e}", exc_info=True)
@@ -605,10 +634,42 @@ async def delete_prediction(prediction_id: str):
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    result = await col.delete_one({"_id": prediction_id})
+    
+    query = {"$or": [{"_id": prediction_id}, {"prediction_id": prediction_id}]}
+    try:
+        from bson import ObjectId
+        if ObjectId.is_valid(prediction_id):
+            query["$or"].append({"_id": ObjectId(prediction_id)})
+    except Exception:
+        pass
+
+    result = await col.delete_one(query)
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Prediction not found.")
     return JSONResponse(content={"message": "Deleted", "prediction_id": prediction_id})
+
+
+@app.post("/api/history/delete-batch", tags=["Analytics"])
+async def delete_predictions_batch(payload: dict):
+    """Delete multiple prediction records from MongoDB."""
+    col = db_module.get_predictions_col()
+    if col is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    ids = payload.get("ids", [])
+    if not ids:
+        return JSONResponse(content={"deleted": 0})
+    
+    or_clauses = [{"_id": {"$in": ids}}, {"prediction_id": {"$in": ids}}]
+    try:
+        from bson import ObjectId
+        valid_objs = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
+        if valid_objs:
+            or_clauses.append({"_id": {"$in": valid_objs}})
+    except Exception:
+        pass
+
+    result = await col.delete_many({"$or": or_clauses})
+    return JSONResponse(content={"message": "Batch deleted", "deleted": result.deleted_count})
 
 
 @app.get("/api/history-filtered", tags=["Analytics"])

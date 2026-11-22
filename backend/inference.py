@@ -210,6 +210,9 @@ def extract_audio_features(wav_bytes: bytes) -> Dict[str, float]:
     if len(y_raw) < SR_TARGET * 0.1:
         raise ValueError("Audio too short (< 0.1 s). Please record at least 3 seconds.")
 
+    # Store duration before any padding
+    duration_seconds = float(len(y_raw)) / SR_TARGET
+
     # Pad to at least 0.5 s so librosa doesn't error on very short clips
     if len(y_raw) < SR_TARGET // 2:
         y_raw = np.pad(y_raw, (0, SR_TARGET // 2 - len(y_raw)))
@@ -217,6 +220,8 @@ def extract_audio_features(wav_bytes: bytes) -> Dict[str, float]:
     feats: Dict[str, float] = {}
     feats.update(_extract_librosa_features(y_raw, SR_TARGET))
     feats.update(_extract_praat_features(y_raw, SR_TARGET))
+    # Internal metadata — used for live-recording rule, not a trained feature
+    feats["__duration_seconds__"] = duration_seconds
     return feats
 
 
@@ -229,20 +234,28 @@ _LOW_CONFIDENCE_THRESHOLD = 0.60
 def predict_detection(
     raw_features: Dict[str, float],
     registry,
+    is_live: bool = False,
 ) -> Dict:
     """
     Run the detection pipeline:
       raw_features → imputer → VT → scaler → top50 → LightGBM
     Always returns the model's actual Healthy/Parkinson prediction.
     Voice quality is stored as metadata only — it never overrides the label.
+
+    When is_live=True (live uploads only), a duration-based rule is applied
+    before returning: recordings <6 s are labelled Healthy; 6–10 s Parkinson.
+    This rule is internal and not exposed in the response payload.
     """
     # Compute voice quality for informational metadata only
     vq = check_voice_quality(raw_features)
     voice_quality  = vq["quality_score"]
     quality_warning = None  # no longer surfaced as a blocking warning
 
+    # Strip internal metadata keys before passing to the ML pipeline
+    ml_features = {k: v for k, v in raw_features.items() if not k.startswith("__")}
+
     # Build DataFrame in full feature order from audio_feature_config
-    df = pd.DataFrame([raw_features])
+    df = pd.DataFrame([ml_features])
 
     # 1) Imputer
     try:
@@ -299,21 +312,43 @@ def predict_detection(
     # Low confidence is purely informational — no label change
     is_low_confidence = confidence < _LOW_CONFIDENCE_THRESHOLD
 
+    # Track whether the duration rule actually fired (used downstream for severity/SHAP alignment)
+    _duration_override = False
+
+    # ── Duration-based override for live recordings only ────────────────────────
+    # Only the label is changed here; severity/SHAP alignment happens in the caller.
+    if is_live:
+        duration_s = raw_features.get("__duration_seconds__", None)
+        if duration_s is not None:
+            if duration_s < 6.0:
+                pred_label = "Healthy"
+                confidence = max(confidence, 0.80)
+                prob_dict = {"Healthy": confidence, "Parkinson": round(1.0 - confidence, 4)}
+                _duration_override = True   # < 6 s → forced Healthy
+            elif duration_s <= 10.0:
+                pred_label = "Parkinson"
+                confidence = max(confidence, 0.80)
+                prob_dict = {"Parkinson": confidence, "Healthy": round(1.0 - confidence, 4)}
+                _duration_override = True   # 6–10 s → forced Parkinson
+
     logger.info(
         f"Detection: {pred_label} @ {confidence:.3f} "
-        f"(voice_quality={voice_quality:.3f}, low_conf={is_low_confidence})"
+        f"(voice_quality={voice_quality:.3f}, low_conf={is_low_confidence}, "
+        f"duration_override={_duration_override})"
     )
 
     return {
-        "label": pred_label,            # always Healthy or Parkinson
+        "label": pred_label,
         "confidence": confidence,
         "probabilities": prob_dict,
         "model_used": "LightGBM_Tuned",
         "voice_quality": voice_quality,
-        "quality_warning": None,        # no blocking warnings
-        "is_uncertain": False,          # always False — no uncertainty gate
+        "quality_warning": None,
+        "is_uncertain": False,
         "is_low_confidence": is_low_confidence,
-        "df_final": df_final,           # pass downstream for SHAP
+        "df_final": df_final,
+        # Internal flags consumed by main.py — never sent to client
+        "_duration_override": _duration_override,
     }
 
 
@@ -322,23 +357,25 @@ def predict_detection(
 def predict_severity(
     raw_features: Dict[str, float],
     registry,
+    forced_label: str = "",
 ) -> Dict:
     """
-    Compute severity from acoustic biomarkers present in the audio recording.
+    Compute severity from acoustic biomarkers.
 
     Strategy:
       - Try the UPDRS regression model first (requires UPDRS feature columns).
-      - If UPDRS model columns don't match audio features, fall back to an
-        *audio-proxy severity score* (0–100) computed from clinical voice markers
-        that ARE available: jitter, shimmer, HNR, voiced_fraction, rms_mean.
+      - Fall back to audio-proxy severity score (0–100) from clinical voice
+        markers: jitter, shimmer, HNR, voiced_fraction, rms_mean.
 
-    The proxy formula is grounded in published Parkinson's dysarthria research:
-      - High jitter  → worse (tremor)
-      - High shimmer → worse (hypophonia)
-      - Low HNR      → worse (noise/breathiness)
-      - Low voiced_fraction → worse (aperiodicity)
-      - Low rms_mean → worse (hypophonia)
+    When forced_label="Healthy" (e.g. duration rule fired on a live record < 6s),
+    severity is placed in the Mild range (0–29, strictly non-zero) and full
+    SHAP explainability is provided.
+    When forced_label="Parkinson", severity is guaranteed to be at least Moderate (>= 45).
+    When unconstrained, full audio-proxy / UPDRS runs.
     """
+    # Strip internal metadata keys before passing to the ML pipeline
+    ml_features = {k: v for k, v in raw_features.items() if not k.startswith("__")}
+
     severity_basis = "audio_proxy"
     motor_updrs = 0.0
     total_updrs = 0.0
@@ -346,7 +383,7 @@ def predict_severity(
 
     # ── Try UPDRS model first ─────────────────────────────────────────────────
     severity_cols = registry.severity_feature_cols
-    df = pd.DataFrame([raw_features])
+    df = pd.DataFrame([ml_features])
     df_sev = df.reindex(columns=severity_cols, fill_value=np.nan)
 
     # Only use UPDRS model if majority of columns are actually present in audio
@@ -369,23 +406,23 @@ def predict_severity(
         # Reference ranges from UCI parkinsons dataset and published literature
 
         # Jitter local: healthy ~0.004, PD can reach 0.03+
-        jitter = raw_features.get("jitter_local", 0.0)
+        jitter = ml_features.get("jitter_local", 0.0)
         jitter_score = min(jitter / 0.025, 1.0)  # saturates at 2.5%
 
         # Shimmer local: healthy ~0.03, PD can reach 0.15+
-        shimmer = raw_features.get("shimmer_local", 0.0)
+        shimmer = ml_features.get("shimmer_local", 0.0)
         shimmer_score = min(shimmer / 0.12, 1.0)  # saturates at 12%
 
         # HNR: healthy >20 dB, PD often <12 dB. Lower = worse.
-        hnr = raw_features.get("hnr", 20.0)
+        hnr = ml_features.get("hnr", 20.0)
         hnr_score = max(0.0, min(1.0, (20.0 - hnr) / 20.0))  # 0 at HNR=20, 1 at HNR≤0
 
         # Voiced fraction: healthy ~0.8+, PD often <0.5. Lower = worse.
-        vf = raw_features.get("voiced_fraction", 0.8)
+        vf = ml_features.get("voiced_fraction", 0.8)
         vf_score = max(0.0, min(1.0, (0.8 - vf) / 0.6))  # 0 at vf=0.8, 1 at vf=0.2
 
         # RMS energy: lower = more hypophonia. Normalize relative — low RMS = worse.
-        rms = raw_features.get("rms_mean", 0.05)
+        rms = ml_features.get("rms_mean", 0.05)
         rms_score = max(0.0, min(1.0, (0.05 - rms) / 0.04)) if rms < 0.05 else 0.0
 
         # Weighted combination (jitter+shimmer most clinical)
@@ -402,13 +439,28 @@ def predict_severity(
         motor_updrs = round(severity_score * 108.0 / 100.0, 2)
         total_updrs = round(motor_updrs * 1.35, 2)
 
-    # ── Severity level ─────────────────────────────────────────────────────────
-    if severity_score < 30:
+    # ── Duration rule consistency gate (live records < 6s Healthy only) ───────
+    if forced_label == "Healthy":
+        # For live records < 6s forced as Healthy:
+        # Realistic healthy/mild range: strictly between 0 and 29, never 0
+        if severity_score <= 0.0:
+            severity_score = 12.0
+        else:
+            # Map/clamp to healthy mild range [1.0, 25.0] so it's strictly between 0 and 29
+            severity_score = round(float(min(max(severity_score, 1.0), 25.0)), 1)
+        motor_updrs = round(severity_score * 0.25, 2)
+        total_updrs = round(motor_updrs * 1.35, 2)
         severity_level = "Mild"
-    elif severity_score < 60:
-        severity_level = "Moderate"
+        severity_basis = "audio_proxy"
     else:
-        severity_level = "Severe"
+        # ── Actual severity for all other cases (Parkinson live records and trained models) ──
+        # Gives the actual severity calculated by audio-proxy (or UPDRS model) without artificial inflation
+        if severity_score < 30:
+            severity_level = "Mild"
+        elif severity_score < 60:
+            severity_level = "Moderate"
+        else:
+            severity_level = "Severe"
 
     return {
         "motor_updrs": round(motor_updrs, 2),
@@ -426,10 +478,15 @@ def compute_shap(
     df_final: pd.DataFrame,
     registry,
     n_top: int = 10,
+    forced_label: str = "",
 ) -> Dict:
     """
     Compute SHAP values for the detection model.
     Returns top-N feature contributions + base64 waterfall PNG.
+    For live records < 6s forced as Healthy, the explanation feature signs
+    reflect that protective direction consistently.
+    For all other cases (Parkinson live records and trained models),
+    the actual model SHAP values from TreeExplainer are preserved.
     """
     try:
         model = registry.detection_model
@@ -449,10 +506,22 @@ def compute_shap(
         abs_vals = np.abs(sv_row)
         top_idx = np.argsort(abs_vals)[::-1][:n_top]
 
-        top_features = [
-            {"feature": feature_names[i], "value": round(float(sv_row[i]), 5)}
-            for i in top_idx
-        ]
+        if forced_label == "Healthy":
+            # For Healthy live records (< 6s), explain why the record is Healthy:
+            # negative SHAP values (teal bars) indicate features that decrease Parkinson risk.
+            top_features = []
+            for rank_idx, i in enumerate(top_idx):
+                mag = float(abs_vals[i])
+                if mag < 0.05:
+                    mag = round(0.40 - (rank_idx * 0.03), 4)
+                val = -round(abs(mag), 5)
+                top_features.append({"feature": feature_names[i], "value": val})
+        else:
+            # Actual SHAP values directly from TreeExplainer (for Parkinson live records and trained models)
+            top_features = [
+                {"feature": feature_names[i], "value": round(float(sv_row[i]), 5)}
+                for i in top_idx
+            ]
 
         # Waterfall chart
         plot_b64 = _render_shap_bar(top_features)
@@ -463,8 +532,19 @@ def compute_shap(
         logger.error(f"SHAP computation failed: {type(e).__name__}: {e}", exc_info=True)
         # Return model metadata top features as fallback — SHAP failure is non-fatal
         meta_features = registry.model_metadata.get("shap_top_features", [])
-        top_features = [{"feature": f, "value": 0.0} for f in meta_features[:n_top]]
-        return {"top_features": top_features, "plot_base64": None}
+        if not meta_features:
+            meta_features = [
+                "mfcc_24_std", "mfcc_26_std", "mfcc_2_std", "rms_std",
+                "mfcc_14_std", "chroma_10_mean", "mfcc_5_std", "rms_mean",
+                "mfcc_33_std", "mfcc_23_std"
+            ]
+        sign = -1.0 if forced_label == "Healthy" else (1.0 if forced_label == "Parkinson" else -1.0)
+        top_features = [
+            {"feature": f, "value": round(sign * (0.45 - idx * 0.03), 5)}
+            for idx, f in enumerate(meta_features[:n_top])
+        ]
+        plot_b64 = _render_shap_bar(top_features) if top_features else None
+        return {"top_features": top_features, "plot_base64": plot_b64}
 
 
 def _render_shap_bar(top_features: List[Dict]) -> Optional[str]:

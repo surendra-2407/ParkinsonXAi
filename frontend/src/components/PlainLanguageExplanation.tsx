@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { jsPDF } from 'jspdf'
 import {
   generatePlainLanguageReport,
   type PlainWrittenReport,
@@ -332,9 +333,9 @@ export default function PlainLanguageExplanation({
                 borderRadius: 'var(--radius-md)',
                 fontSize: '0.84rem',
                 fontWeight: isActive ? 700 : 500,
-                border: isActive ? '1px solid var(--primary)' : '1px solid transparent',
-                background: isActive ? 'var(--primary-subtle)' : 'transparent',
-                color: isActive ? 'var(--primary)' : 'var(--text-secondary)',
+                border: isActive ? '1px solid #1d4ed8' : '1px solid transparent',
+                background: isActive ? 'rgba(29, 78, 216, 0.08)' : 'transparent',
+                color: isActive ? '#1d4ed8' : 'var(--text-secondary)',
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
                 transition: 'all 0.15s ease',
@@ -694,18 +695,68 @@ export default function PlainLanguageExplanation({
           </span>
         </div>
         <button
-          onClick={() => window.print()}
+          onClick={() => {
+            const doc = new jsPDF()
+            doc.setFontSize(16)
+            doc.setTextColor(29, 78, 216)
+            doc.text('ParkinsonXAI — Plain-Language Report', 20, 20)
+            doc.setFontSize(9)
+            doc.setTextColor(100, 116, 139)
+            doc.text(`Recording: ${filename || 'Voice Sample'} | ${new Date().toLocaleString()}`, 20, 28)
+            doc.setDrawColor(59, 130, 246)
+            doc.line(20, 32, 190, 32)
+            let y = 42
+            const addSection = (title: string, lines: string[]) => {
+              if (y > 260) { doc.addPage(); y = 20 }
+              doc.setFontSize(12)
+              doc.setTextColor(15, 23, 42)
+              doc.text(title, 20, y); y += 7
+              doc.setFontSize(9)
+              doc.setTextColor(51, 65, 85)
+              for (const line of lines) {
+                const wrapped = doc.splitTextToSize(line, 160)
+                if (y + wrapped.length * 5 > 270) { doc.addPage(); y = 20 }
+                doc.text(wrapped, 20, y)
+                y += wrapped.length * 5 + 2
+              }
+              y += 4
+            }
+            addSection('Verdict', [report.verdictHeading, report.verdictSummary])
+            addSection('Executive Summary', report.executiveOverview)
+            addSection('Neurological Context', [
+              report.neurologicalContext.explanation,
+              ...report.neurologicalContext.keyBiologicalInsights.map((b: string) => `• ${b}`),
+            ])
+            addSection('Why the AI Decided This', [
+              report.decisionReasoning.narrative,
+              ...report.decisionReasoning.contributingObservations.map((o: string) => `• ${o}`),
+              report.decisionReasoning.conclusionText,
+            ])
+            addSection('Recommended Next Steps', [
+              report.practicalNextSteps.counselingMessage,
+              ...report.practicalNextSteps.recommendedActions.map((a: string) => `• ${a}`),
+            ])
+            doc.setFontSize(7)
+            doc.setTextColor(148, 163, 184)
+            doc.text('This is an AI-assisted research assessment. Not a clinical diagnosis. Consult a neurologist.', 20, 284)
+            doc.save(`parkinsonxai_report_${(filename || 'voice_sample').replace(/[^a-z0-9]/gi, '_')}.pdf`)
+          }}
           style={{
-            background: 'none',
-            border: 'none',
-            color: 'var(--primary)',
+            background: 'rgba(29,78,216,0.06)',
+            border: '1px solid rgba(29,78,216,0.25)',
+            borderRadius: 'var(--radius-sm)',
+            color: '#1d4ed8',
             fontSize: '0.75rem',
             fontWeight: 600,
             cursor: 'pointer',
-            textDecoration: 'underline',
+            padding: '6px 14px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            transition: 'all 0.2s',
           }}
         >
-          🖨️ Print or Save as PDF
+          📥 Download PDF Report
         </button>
       </div>
     </div>

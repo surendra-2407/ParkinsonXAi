@@ -278,13 +278,29 @@ print(f"    test_RMSE: {best_total_row['test_rmse']:.4f}")
 print(f"    test_R²:   {best_total_row['test_r2']:.4f}")
 
 # Save best severity model (motor_UPDRS focused)
+# BUG FIX: original else branch always saved RandomForestRegressor even when
+# best_motor_row["model"] == "ExtraTrees". Now handles all model types correctly.
 if best_motor_row["model"] == "XGBoost_Tuned":
     best_severity_model = xgb.XGBRegressor(**best_xgb_r)
     best_severity_model.fit(X_tr, ym_tr)
 elif best_motor_row["model"] == "LightGBM_Tuned":
     best_severity_model = lgb.LGBMRegressor(**best_lgb_r)
     best_severity_model.fit(X_tr, ym_tr)
+elif best_motor_row["model"] == "ExtraTrees":
+    from sklearn.ensemble import ExtraTreesRegressor
+    best_severity_model = ExtraTreesRegressor(n_estimators=200, random_state=42, n_jobs=-1)
+    best_severity_model.fit(X_tr, ym_tr)
+elif best_motor_row["model"] == "XGBoost":
+    best_severity_model = xgb.XGBRegressor(n_estimators=200, learning_rate=0.05, max_depth=5,
+                                             random_state=42, verbosity=0)
+    best_severity_model.fit(X_tr, ym_tr)
+elif best_motor_row["model"] == "CatBoost":
+    from catboost import CatBoostRegressor
+    best_severity_model = CatBoostRegressor(iterations=200, learning_rate=0.05, depth=6,
+                                              random_seed=42, verbose=0)
+    best_severity_model.fit(X_tr, ym_tr)
 else:
+    # Fallback: RandomForest
     best_severity_model = RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1)
     best_severity_model.fit(X_tr, ym_tr)
 

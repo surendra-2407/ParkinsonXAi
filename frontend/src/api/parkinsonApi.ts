@@ -156,6 +156,8 @@ export const parkinsonApi = {
     const fd = new FormData()
     fd.append('file', file)
     if (sessionId) fd.append('session_id', sessionId)
+    const isLive = file.name.startsWith('live_') || file.name === 'live_recording.wav'
+    fd.append('is_live', String(isLive))
     return api.post<FullAnalysisResponse>('/predict-full', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 120_000,
@@ -174,6 +176,7 @@ export const parkinsonApi = {
 
   predictionDetail: (id: string) => api.get(`/history/detail/${id}`),
   deletePrediction: (id: string) => api.delete(`/history/${id}`),
+  deletePredictionsBatch: (ids: string[]) => api.post('/history/delete-batch', { ids }),
 
   activity: (days = 30) => api.get<{ activity: ActivityPoint[] }>('/activity', { params: { days } }),
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import AudioInput from '../components/AudioInput'
 import { useSession } from '../hooks/useSession'
@@ -14,12 +14,13 @@ export default function HomePage() {
     if (file) analyze(file)
   }
 
-  // Redirect to results when done
-  if (state === 'done' && result) {
-    localStorage.setItem('xai_last_result', JSON.stringify(result))
-    navigate('/results', { state: { result } })
-    return null
-  }
+  // Redirect to results when done safely within useEffect
+  useEffect(() => {
+    if (state === 'done' && result) {
+      localStorage.setItem('xai_last_result', JSON.stringify(result))
+      navigate('/results', { state: { result } })
+    }
+  }, [state, result, navigate])
 
   return (
     <div className="page">

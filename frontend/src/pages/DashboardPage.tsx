@@ -8,11 +8,9 @@ import PredictionHistory from '../components/PredictionHistory'
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Legend } from 'recharts'
 
 const QUICK_LINKS = [
-  { to: '/model-performance', label: 'Model Performance', icon: '🏆', color: '#a855f7' },
-  { to: '/shap',              label: 'SHAP Explainability', icon: '🔬', color: '#14b8a6' },
-  { to: '/updrs',             label: 'UPDRS Severity',     icon: '📈', color: '#f59e0b' },
-  { to: '/datasets',          label: 'Datasets',           icon: '🗄️', color: '#3b82f6' },
-  { to: '/features',          label: 'Feature Engineering', icon: '⚙️', color: '#ec4899' },
+  { to: '/analyze', label: 'Voice Assessment', icon: '🎙️', color: '#38bdf8' },
+  { to: '/shap',     label: 'Biomarkers & SHAP XAI', icon: '🔬', color: '#14b8a6' },
+  { to: '/history',  label: 'Patient History Logs',  icon: '🕒', color: '#a855f7' },
 ]
 
 export default function DashboardPage() {
@@ -202,7 +200,7 @@ export default function DashboardPage() {
 
         {/* Quick navigation links */}
         <div style={{ marginBottom: 24 }}>
-          <p className="section-label" style={{ marginBottom: 12 }}>Research Sections</p>
+          <p className="section-label" style={{ marginBottom: 12 }}>Clinical Quick Actions</p>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             {QUICK_LINKS.map(link => (
               <NavLink
