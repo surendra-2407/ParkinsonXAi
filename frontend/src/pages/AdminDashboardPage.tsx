@@ -379,7 +379,7 @@ export default function AdminDashboardPage() {
               Parkinson Cases
             </div>
             <div style={{ fontSize: '2rem', fontWeight: 800, color: '#f87171', marginTop: 4 }}>
-              {stats?.total_parkinson != null ? stats.total_parkinson : '—'}
+              {stats?.parkinson_count != null ? stats.parkinson_count : '—'}
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
               Positive screenings
@@ -391,7 +391,7 @@ export default function AdminDashboardPage() {
               Healthy Controls
             </div>
             <div style={{ fontSize: '2rem', fontWeight: 800, color: '#34d399', marginTop: 4 }}>
-              {stats?.total_healthy != null ? stats.total_healthy : '—'}
+              {stats?.healthy_count != null ? stats.healthy_count : '—'}
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
               Negative screenings

@@ -21,7 +21,7 @@ export default function LandingPage() {
     <div className="landing-page" style={{ minHeight: '100vh', background: 'var(--bg-primary)', transition: 'background 0.3s ease', position: 'relative' }}>
 
       {/* ── 3D Interactive Hero Section ── */}
-      <section style={{
+      <section className="hero-section-3d" style={{
         position: 'relative',
         padding: '50px 24px 80px',
         maxWidth: 1240,
