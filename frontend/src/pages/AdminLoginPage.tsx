@@ -28,13 +28,13 @@ export default function AdminLoginPage() {
     }
 
     setLoading(true)
-    const success = await adminLogin(email, password)
+    const result = await adminLogin(email, password)
     setLoading(false)
 
-    if (success) {
+    if (result.success) {
       navigate('/admin')
     } else {
-      setError('Access denied. Invalid administrator credentials.')
+      setError(result.message || 'Access denied. Invalid administrator credentials.')
     }
   }
 

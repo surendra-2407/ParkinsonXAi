@@ -53,6 +53,15 @@ async def setup():
     ])
     print("✅  sessions     — 2 indexes created")
 
+    # ── users ──────────────────────────────────────────────────────────
+    users = db["users"]
+    await users.create_indexes([
+        IndexModel([("email", ASCENDING)], unique=True, name="idx_user_email_unique"),
+        IndexModel([("role", ASCENDING)],               name="idx_user_role"),
+        IndexModel([("created_at", DESCENDING)],        name="idx_user_created_at"),
+    ])
+    print("✅  users        — 3 indexes created")
+
     # Show collection list
     cols = await db.list_collection_names()
     print(f"\n📦  Collections in '{DB_NAME}': {cols or '(will be created on first write)'}")

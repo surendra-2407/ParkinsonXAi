@@ -3,19 +3,26 @@ main.py — FastAPI application for ParkinsonXAI
 All 8 API endpoints + MongoDB integration via Motor.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import math
 import os
+import re
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pymongo.errors import DuplicateKeyError
 
 load_dotenv()
 
@@ -34,6 +41,106 @@ MONGO_URL = os.getenv("MONGODB_URL", "")
 DB_NAME = os.getenv("DATABASE_NAME", "parkinson_xai")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
 MODEL_BASE_PATH = os.getenv("MODEL_BASE_PATH", "../models")
+
+ADMIN_EMAIL = "suripallapothu18@gmail.com"
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "Suri@9182")
+ADMIN_NAME = "Suri (Administrator)"
+_AUTH_SECRET = hashlib.sha256(
+    f"parkinsonxai-auth:{os.getenv('AUTH_SECRET', MONGO_URL or 'local')}".encode("utf-8")
+).digest()
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
+    """Hash a password with PBKDF2-HMAC-SHA256 and a 16-byte hex salt."""
+    if salt is None:
+        salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        100_000,
+    ).hex()
+    return digest, salt
+
+
+def _verify_password(password: str, expected_hash: str, salt: str) -> bool:
+    """Verify a password against its stored PBKDF2-HMAC-SHA256 hash."""
+    if not expected_hash or not salt:
+        return False
+    digest, _ = _hash_password(password, salt)
+    return hmac.compare_digest(digest, expected_hash)
+
+
+def _create_auth_token(user_id: str, email: str, role: str) -> str:
+    """Create a signed HMAC-SHA256 session token valid for 7 days."""
+    exp = int((datetime.now(timezone.utc) + timedelta(days=7)).timestamp())
+    payload = json.dumps({"id": user_id, "email": email, "role": role, "exp": exp}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_AUTH_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _decode_auth_token(token: str) -> Optional[dict]:
+    """Verify HMAC signature and expiry of a session token."""
+    try:
+        if not token or "." not in token:
+            return None
+        b64, sig = token.split(".", 1)
+        expected_sig = hmac.new(_AUTH_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        padding = "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(b64 + padding).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(datetime.now(timezone.utc).timestamp()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _serialize_auth_user(doc: dict) -> sc.AuthUser:
+    created = doc.get("created_at")
+    created_str = created.isoformat() if isinstance(created, datetime) else str(created or datetime.now(timezone.utc).isoformat())
+    return sc.AuthUser(
+        id=str(doc["_id"]),
+        email=doc["email"],
+        name=doc.get("name", doc["email"].split("@")[0]),
+        role=doc.get("role", "user"),
+        userRole=doc.get("userRole"),
+        createdAt=created_str,
+    )
+
+
+async def _ensure_admin_user() -> None:
+    """Ensure the authorized administrator account exists in MongoDB with current credentials."""
+    col = db_module.get_users_col()
+    if col is None:
+        return
+    try:
+        pw_hash, salt = _hash_password(ADMIN_PASSWORD)
+        now = datetime.now(timezone.utc)
+        await col.update_one(
+            {"email": ADMIN_EMAIL},
+            {
+                "$set": {
+                    "name": ADMIN_NAME,
+                    "role": "admin",
+                    "userRole": "System Administrator",
+                    "password_hash": pw_hash,
+                    "salt": salt,
+                    "updated_at": now,
+                },
+                "$setOnInsert": {
+                    "email": ADMIN_EMAIL,
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+        )
+        logger.info("Administrator account synced in MongoDB ✓")
+    except Exception as e:
+        logger.warning(f"Failed to sync admin user in MongoDB: {e}")
 
 # SHAP snapshot — key features to store
 SNAPSHOT_KEYS = [
@@ -62,6 +169,7 @@ async def lifespan(app: FastAPI):
         try:
             await db_module.connect_db(MONGO_URL, DB_NAME)
             logger.info("MongoDB connected ✓")
+            await _ensure_admin_user()
         except Exception as e:
             logger.error(f"MongoDB connection failed (running without DB): {e}")
     else:
@@ -149,6 +257,134 @@ async def health_check():
         models_loaded=get_registry().loaded,
         timestamp=datetime.now(timezone.utc),
     )
+
+
+# ── Authentication Endpoints (MongoDB-backed) ─────────────────────────────────
+
+@app.post("/api/auth/register", response_model=sc.AuthResponse, tags=["Auth"])
+async def auth_register(payload: sc.RegisterRequest):
+    """Create a new user account stored in MongoDB with a salted password hash."""
+    name = (payload.name or "").strip()
+    clean_email = (payload.email or "").strip().lower()
+    password = payload.password or ""
+    user_role = (payload.user_role or "Clinician").strip() or "Clinician"
+
+    if not name:
+        raise HTTPException(status_code=400, detail="Full name is required.")
+    if not _EMAIL_RE.match(clean_email):
+        raise HTTPException(status_code=400, detail="Please provide a valid email address.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    if clean_email == ADMIN_EMAIL.lower():
+        raise HTTPException(status_code=403, detail="This email is reserved for system administration.")
+
+    col = db_module.get_users_col()
+    if col is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable. Cannot create account right now.")
+
+    existing = await col.find_one({"email": clean_email})
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+
+    pw_hash, salt = _hash_password(password)
+    now = datetime.now(timezone.utc)
+    user_id = str(uuid.uuid4())
+    doc = {
+        "_id": user_id,
+        "email": clean_email,
+        "name": name,
+        "role": "user",
+        "userRole": user_role,
+        "password_hash": pw_hash,
+        "salt": salt,
+        "created_at": now,
+        "last_login": now,
+    }
+    try:
+        await col.insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+
+    user_obj = _serialize_auth_user(doc)
+    token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
+    return sc.AuthResponse(user=user_obj, token=token)
+
+
+@app.post("/api/auth/login", response_model=sc.AuthResponse, tags=["Auth"])
+async def auth_login(payload: sc.LoginRequest):
+    """Authenticate an existing account against MongoDB users collection."""
+    clean_email = (payload.email or "").strip().lower()
+    password = payload.password or ""
+
+    if not clean_email or not password:
+        raise HTTPException(status_code=400, detail="Please enter both email and password.")
+
+    col = db_module.get_users_col()
+    if col is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable. Cannot verify account credentials.")
+
+    doc = await col.find_one({"email": clean_email})
+    if not doc:
+        raise HTTPException(
+            status_code=401,
+            detail="No account found with this email. Please create an account first.",
+        )
+
+    if not _verify_password(password, doc.get("password_hash", ""), doc.get("salt", "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password. Please try again.")
+
+    now = datetime.now(timezone.utc)
+    await col.update_one({"_id": doc["_id"]}, {"$set": {"last_login": now}})
+
+    user_obj = _serialize_auth_user(doc)
+    token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
+    return sc.AuthResponse(user=user_obj, token=token)
+
+
+@app.post("/api/auth/admin-login", response_model=sc.AuthResponse, tags=["Auth"])
+async def auth_admin_login(payload: sc.LoginRequest):
+    """Strictly authenticate the authorized administrator account."""
+    clean_email = (payload.email or "").strip().lower()
+    password = payload.password or ""
+
+    if clean_email != ADMIN_EMAIL.lower():
+        raise HTTPException(status_code=401, detail="Access denied. Invalid administrator credentials.")
+
+    col = db_module.get_users_col()
+    if col is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable. Cannot verify administrator credentials.")
+
+    doc = await col.find_one({"email": ADMIN_EMAIL})
+    if not doc or doc.get("role") != "admin":
+        raise HTTPException(status_code=401, detail="Access denied. Administrator account not configured.")
+
+    if not _verify_password(password, doc.get("password_hash", ""), doc.get("salt", "")):
+        raise HTTPException(status_code=401, detail="Access denied. Invalid administrator credentials.")
+
+    now = datetime.now(timezone.utc)
+    await col.update_one({"_id": doc["_id"]}, {"$set": {"last_login": now}})
+
+    user_obj = _serialize_auth_user(doc)
+    token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
+    return sc.AuthResponse(user=user_obj, token=token)
+
+
+@app.post("/api/auth/verify", response_model=sc.AuthUser, tags=["Auth"])
+async def auth_verify(payload: sc.VerifyTokenRequest):
+    """Verify session token and confirm the account exists in MongoDB."""
+    decoded = _decode_auth_token(payload.token)
+    if not decoded:
+        raise HTTPException(status_code=401, detail="Invalid or expired session.")
+
+    col = db_module.get_users_col()
+    if col is None:
+        raise HTTPException(status_code=503, detail="Database unavailable.")
+
+    doc = await col.find_one({"email": decoded.get("email", "").lower()})
+    if not doc:
+        raise HTTPException(status_code=401, detail="Account no longer exists.")
+
+    return _serialize_auth_user(doc)
 
 
 def _is_live_request(file: UploadFile, is_live: Optional[str] = None) -> bool:

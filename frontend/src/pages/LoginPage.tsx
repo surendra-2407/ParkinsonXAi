@@ -32,13 +32,13 @@ export default function LoginPage() {
       return
     }
 
-    const success = await login(email, password)
+    const result = await login(email, password)
     setLoading(false)
 
-    if (success) {
+    if (result.success) {
       navigate('/analyze')
     } else {
-      setError('Invalid email or password. Please verify your credentials or register.')
+      setError(result.message || 'Invalid email or password. Please verify your credentials or register.')
     }
   }
 

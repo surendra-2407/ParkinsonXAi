@@ -149,8 +149,34 @@ export interface ActivityPoint {
   healthy: number
 }
 
+export interface AuthUserDTO {
+  id: string
+  email: string
+  name: string
+  role: 'user' | 'admin'
+  userRole?: string
+  createdAt: string
+}
+
+export interface AuthResponseDTO {
+  user: AuthUserDTO
+  token: string
+}
+
 export const parkinsonApi = {
   health: () => api.get('/health'),
+
+  authRegister: (payload: { name: string; email: string; password: string; user_role?: string }) =>
+    api.post<AuthResponseDTO>('/auth/register', payload),
+
+  authLogin: (payload: { email: string; password: string }) =>
+    api.post<AuthResponseDTO>('/auth/login', payload),
+
+  authAdminLogin: (payload: { email: string; password: string }) =>
+    api.post<AuthResponseDTO>('/auth/admin-login', payload),
+
+  authVerify: (token: string) =>
+    api.post<AuthUserDTO>('/auth/verify', { token }),
 
   predict: (file: File, sessionId?: string) => {
     const fd = new FormData()

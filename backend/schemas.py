@@ -136,3 +136,35 @@ class HealthResponse(BaseModel):
     db: str
     models_loaded: bool
     timestamp: datetime
+
+
+# ── Auth ──────────────────────────────────────────────────────────────────────
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    user_role: Optional[str] = "Clinician"
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class VerifyTokenRequest(BaseModel):
+    token: str
+
+
+class AuthUser(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str
+    userRole: Optional[str] = None
+    createdAt: str
+
+
+class AuthResponse(BaseModel):
+    user: AuthUser
+    token: str

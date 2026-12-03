@@ -1,4 +1,6 @@
 import { createContext, useContext, useState, useEffect, type ReactNode } from 'react'
+import axios from 'axios'
+import { parkinsonApi } from '../api/parkinsonApi'
 
 export interface User {
   id: string
@@ -9,7 +11,7 @@ export interface User {
   createdAt: string
 }
 
-interface RegisterResult {
+export interface AuthResult {
   success: boolean
   message?: string
 }
@@ -18,9 +20,9 @@ interface AuthContextType {
   user: User | null
   isAuthenticated: boolean
   isAdmin: boolean
-  login: (email: string, password: string) => Promise<boolean>
-  adminLogin: (email: string, password: string) => Promise<boolean>
-  register: (name: string, email: string, password: string, userRole?: string) => Promise<RegisterResult>
+  login: (email: string, password: string) => Promise<AuthResult>
+  adminLogin: (email: string, password: string) => Promise<AuthResult>
+  register: (name: string, email: string, password: string, userRole?: string) => Promise<AuthResult>
   logout: () => void
 }
 
@@ -28,162 +30,167 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   isAuthenticated: false,
   isAdmin: false,
-  login: async () => false,
-  adminLogin: async () => false,
+  login: async () => ({ success: false }),
+  adminLogin: async () => ({ success: false }),
   register: async () => ({ success: false }),
   logout: () => {},
 })
 
-const STORAGE_KEY = 'parkinsonxai_auth'
-const REGISTERED_USERS_KEY = 'parkinsonxai_registered_users'
+const STORAGE_KEY = 'parkinsonxai_auth_session'
+const ADMIN_EMAIL = 'suripallapothu18@gmail.com'
 
-// Strictly authorized Admin configuration
-const ADMIN_CONFIG = {
-  email: 'suripallapothu18@gmail.com',
-  password: 'Suri@9182',
-  name: 'Suri (Administrator)',
+interface SavedSession {
+  user: User
+  token: string
 }
 
-interface StoredAccount {
-  name: string
-  email: string
-  password: string
-  userRole: string
-  createdAt: string
+function loadSavedSession(): SavedSession | null {
+  try {
+    // Clear legacy demo localStorage keys so pre-fix sessions cannot bypass MongoDB auth
+    localStorage.removeItem('parkinsonxai_auth')
+    localStorage.removeItem('parkinsonxai_registered_users')
+
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<SavedSession>
+    if (!parsed?.user?.email || !parsed?.token) {
+      localStorage.removeItem(STORAGE_KEY)
+      return null
+    }
+    return { user: parsed.user, token: parsed.token }
+  } catch {
+    return null
+  }
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError(err)) {
+    const detail = err.response?.data?.detail
+    if (typeof detail === 'string' && detail.trim()) return detail
+    if (!err.response) return 'Cannot reach authentication server. Please ensure the backend is running.'
+  }
+  return fallback
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY)
-      return saved ? JSON.parse(saved) : null
-    } catch {
-      return null
-    }
-  })
+  const [session, setSession] = useState<SavedSession | null>(loadSavedSession)
 
   useEffect(() => {
-    if (user) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(user))
+    if (session) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(session))
     } else {
       localStorage.removeItem(STORAGE_KEY)
     }
-  }, [user])
+  }, [session])
 
-  const getStoredAccounts = (): Record<string, StoredAccount> => {
+  // Verify any saved session token against MongoDB on app load
+  useEffect(() => {
+    if (!session?.token) return
+    let cancelled = false
+    parkinsonApi
+      .authVerify(session.token)
+      .then(res => {
+        if (!cancelled && res.data) {
+          setSession(prev => (prev ? { user: res.data, token: prev.token } : null))
+        }
+      })
+      .catch(err => {
+        if (cancelled) return
+        if (axios.isAxiosError(err) && (err.response?.status === 401 || err.response?.status === 403)) {
+          setSession(null)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+    // Run only once on mount for the initial restored session
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const register = async (
+    name: string,
+    email: string,
+    password: string,
+    userRole = 'Clinician'
+  ): Promise<AuthResult> => {
+    const cleanEmail = email.trim().toLowerCase()
+    if (!name.trim()) return { success: false, message: 'Full name is required.' }
+    if (!cleanEmail || !cleanEmail.includes('@')) return { success: false, message: 'Valid email is required.' }
+    if (!password || password.length < 6) return { success: false, message: 'Password must be at least 6 characters.' }
+
     try {
-      const data = localStorage.getItem(REGISTERED_USERS_KEY)
-      return data ? JSON.parse(data) : {}
-    } catch {
-      return {}
-    }
-  }
-
-  const register = async (name: string, email: string, password: string, userRole = 'Clinician'): Promise<RegisterResult> => {
-    const cleanEmail = email.trim().toLowerCase()
-    if (!name.trim()) return { success: false, message: 'Name is required' }
-    if (!cleanEmail || !cleanEmail.includes('@')) return { success: false, message: 'Valid email is required' }
-    if (!password || password.length < 6) return { success: false, message: 'Password must be at least 6 characters' }
-
-    if (cleanEmail === ADMIN_CONFIG.email.toLowerCase()) {
-      return { success: false, message: 'This email is reserved for system administration' }
-    }
-
-    const accounts = getStoredAccounts()
-    if (accounts[cleanEmail]) {
-      return { success: false, message: 'An account with this email already exists. Please sign in.' }
-    }
-
-    const newAccount: StoredAccount = {
-      name: name.trim(),
-      email: cleanEmail,
-      password: password,
-      userRole,
-      createdAt: new Date().toISOString(),
-    }
-
-    accounts[cleanEmail] = newAccount
-    localStorage.setItem(REGISTERED_USERS_KEY, JSON.stringify(accounts))
-
-    // Auto-login upon registration
-    const sessionUser: User = {
-      id: `usr_${Date.now()}`,
-      email: cleanEmail,
-      name: newAccount.name,
-      role: 'user',
-      userRole: newAccount.userRole,
-      createdAt: newAccount.createdAt,
-    }
-    setUser(sessionUser)
-    return { success: true }
-  }
-
-  const login = async (email: string, password: string): Promise<boolean> => {
-    const cleanEmail = email.trim().toLowerCase()
-    const accounts = getStoredAccounts()
-
-    // 1. Check registered accounts
-    const account = accounts[cleanEmail]
-    if (account && account.password === password) {
-      setUser({
-        id: `usr_${cleanEmail.replace(/[^a-zA-Z0-9]/g, '_')}`,
+      const res = await parkinsonApi.authRegister({
+        name: name.trim(),
         email: cleanEmail,
-        name: account.name,
-        role: 'user',
-        userRole: account.userRole,
-        createdAt: account.createdAt,
+        password,
+        user_role: userRole,
       })
-      return true
-    }
-
-    // 2. Allow general login for quick demo access with any password >= 4 chars
-    if (cleanEmail && password.length >= 4) {
-      setUser({
-        id: `usr_${Date.now()}`,
-        email: cleanEmail,
-        name: cleanEmail.split('@')[0],
-        role: 'user',
-        userRole: 'Healthcare Professional',
-        createdAt: new Date().toISOString(),
-      })
-      return true
-    }
-
-    return false
-  }
-
-  const adminLogin = async (email: string, password: string): Promise<boolean> => {
-    const cleanEmail = email.trim().toLowerCase()
-    // STRICT CHECK: Only suripallapothu18@gmail.com and password Suri@9182 can access admin
-    if (cleanEmail === ADMIN_CONFIG.email.toLowerCase() && password === ADMIN_CONFIG.password) {
-      const adminUser: User = {
-        id: 'adm_suri_root',
-        email: ADMIN_CONFIG.email,
-        name: ADMIN_CONFIG.name,
-        role: 'admin',
-        createdAt: new Date().toISOString(),
+      setSession({ user: res.data.user, token: res.data.token })
+      return { success: true }
+    } catch (err) {
+      return {
+        success: false,
+        message: extractErrorMessage(err, 'Registration failed. Please check your details.'),
       }
-      setUser(adminUser)
-      return true
     }
-    return false
   }
 
-  const logout = () => setUser(null)
+  const login = async (email: string, password: string): Promise<AuthResult> => {
+    const cleanEmail = email.trim().toLowerCase()
+    if (!cleanEmail || !password) {
+      return { success: false, message: 'Please enter both email and password.' }
+    }
 
-  // Verify isAdmin dynamically based on exact email and role
-  const isAdmin = user !== null && user.role === 'admin' && user.email.toLowerCase() === ADMIN_CONFIG.email.toLowerCase()
+    try {
+      const res = await parkinsonApi.authLogin({ email: cleanEmail, password })
+      setSession({ user: res.data.user, token: res.data.token })
+      return { success: true }
+    } catch (err) {
+      return {
+        success: false,
+        message: extractErrorMessage(err, 'Invalid email or password. Please verify your credentials or create an account.'),
+      }
+    }
+  }
+
+  const adminLogin = async (email: string, password: string): Promise<AuthResult> => {
+    const cleanEmail = email.trim().toLowerCase()
+    if (!cleanEmail || !password) {
+      return { success: false, message: 'Please provide both administrator email and password.' }
+    }
+
+    try {
+      const res = await parkinsonApi.authAdminLogin({ email: cleanEmail, password })
+      setSession({ user: res.data.user, token: res.data.token })
+      return { success: true }
+    } catch (err) {
+      return {
+        success: false,
+        message: extractErrorMessage(err, 'Access denied. Invalid administrator credentials.'),
+      }
+    }
+  }
+
+  const logout = () => setSession(null)
+
+  const user = session?.user ?? null
+  const isAdmin =
+    user !== null &&
+    user.role === 'admin' &&
+    user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()
 
   return (
-    <AuthContext.Provider value={{
-      user,
-      isAuthenticated: user !== null,
-      isAdmin,
-      login,
-      adminLogin,
-      register,
-      logout,
-    }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        isAuthenticated: user !== null,
+        isAdmin,
+        login,
+        adminLogin,
+        register,
+        logout,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   )
