@@ -47,7 +47,7 @@ function SemiGauge({
           <path
             d={`M ${strokeW} ${cy} A ${r} ${r} 0 0 1 ${size - strokeW} ${cy}`}
             fill="none"
-            stroke="rgba(255,255,255,0.06)"
+            stroke="var(--border-hover)"
             strokeWidth={strokeW}
             strokeLinecap="round"
           />
@@ -92,9 +92,9 @@ function SemiGauge({
             / 100
           </text>
           {/* Scale labels */}
-          <text x={strokeW + 2} y={cy + 22} fill="rgba(255,255,255,0.25)" fontSize={9} textAnchor="middle">0</text>
-          <text x={cx} y={strokeW - 2} fill="rgba(255,255,255,0.25)" fontSize={9} textAnchor="middle">50</text>
-          <text x={size - strokeW - 2} y={cy + 22} fill="rgba(255,255,255,0.25)" fontSize={9} textAnchor="middle">100</text>
+          <text x={strokeW + 2} y={cy + 22} fill="var(--text-muted)" fontSize={9} textAnchor="middle">0</text>
+          <text x={cx} y={strokeW - 2} fill="var(--text-muted)" fontSize={9} textAnchor="middle">50</text>
+          <text x={size - strokeW - 2} y={cy + 22} fill="var(--text-muted)" fontSize={9} textAnchor="middle">100</text>
         </svg>
       </div>
     </div>

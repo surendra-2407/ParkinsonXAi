@@ -825,6 +825,18 @@ async def get_stats():
         raise HTTPException(status_code=500, detail="Failed to fetch stats.")
 
 
+def _prediction_id_query(prediction_id: str) -> dict:
+    """Build a MongoDB query matching string _id, prediction_id, or valid ObjectId."""
+    clauses: list[dict] = [{"_id": prediction_id}, {"prediction_id": prediction_id}]
+    try:
+        from bson import ObjectId
+        if ObjectId.is_valid(prediction_id):
+            clauses.append({"_id": ObjectId(prediction_id)})
+    except Exception:
+        pass
+    return {"$or": clauses}
+
+
 @app.get("/api/shap-plot/{prediction_id}", tags=["Analytics"])
 async def get_shap_plot(prediction_id: str):
     """Return the stored SHAP plot PNG for a given prediction_id."""
@@ -832,7 +844,7 @@ async def get_shap_plot(prediction_id: str):
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
 
-    doc = await col.find_one({"_id": prediction_id}, {"shap.plot_base64": 1})
+    doc = await col.find_one(_prediction_id_query(prediction_id), {"shap.plot_base64": 1})
     if not doc:
         raise HTTPException(status_code=404, detail="Prediction not found.")
 
@@ -840,7 +852,6 @@ async def get_shap_plot(prediction_id: str):
     if not b64:
         raise HTTPException(status_code=404, detail="No SHAP plot stored for this prediction.")
 
-    import base64
     img_bytes = base64.b64decode(b64)
     from fastapi.responses import Response
     return Response(content=img_bytes, media_type="image/png")
@@ -854,7 +865,7 @@ async def get_prediction_detail(prediction_id: str):
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    doc = await col.find_one({"_id": prediction_id})
+    doc = await col.find_one(_prediction_id_query(prediction_id))
     if not doc:
         raise HTTPException(status_code=404, detail="Prediction not found.")
     doc["_id"] = str(doc["_id"])
@@ -870,16 +881,8 @@ async def delete_prediction(prediction_id: str):
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    
-    query = {"$or": [{"_id": prediction_id}, {"prediction_id": prediction_id}]}
-    try:
-        from bson import ObjectId
-        if ObjectId.is_valid(prediction_id):
-            query["$or"].append({"_id": ObjectId(prediction_id)})
-    except Exception:
-        pass
 
-    result = await col.delete_one(query)
+    result = await col.delete_one(_prediction_id_query(prediction_id))
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Prediction not found.")
     return JSONResponse(content={"message": "Deleted", "prediction_id": prediction_id})
@@ -929,7 +932,6 @@ async def get_history_filtered(
     # Build filter query
     query: dict = {}
     if search:
-        import re
         query["filename"] = {"$regex": re.escape(search), "$options": "i"}
     if label and label in ("Parkinson", "Healthy", "Uncertain"):
         query["detection.label"] = label

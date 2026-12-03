@@ -73,7 +73,11 @@ export default function AdminDashboardPage() {
   function toggleSelect(id: string) {
     setSelectedItems(prev => {
       const next = new Set(prev)
-      next.has(id) ? next.delete(id) : next.add(id)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
       return next
     })
   }
@@ -245,7 +249,7 @@ export default function AdminDashboardPage() {
       doc.text('ParkinsonXAI System — Secure Administrator Record Export', 20, 285)
 
       doc.save(`parkinsonxai_report_${detail.filename || predId}.pdf`)
-    } catch (err) {
+    } catch {
       alert('Failed to generate PDF. Please ensure record exists.')
     } finally {
       setDownloading(null)
@@ -655,10 +659,14 @@ export default function AdminDashboardPage() {
                               {/* View Full Result */}
                               <button
                                 onClick={() => {
-                                  parkinsonApi.predictionDetail(item.prediction_id).then(r => {
-                                    localStorage.setItem('xai_last_result', JSON.stringify(r.data))
-                                    navigate('/results', { state: { result: r.data } })
-                                  })
+                                  parkinsonApi.predictionDetail(item.prediction_id)
+                                    .then(r => {
+                                      localStorage.setItem('xai_last_result', JSON.stringify(r.data))
+                                      navigate('/results', { state: { result: r.data } })
+                                    })
+                                    .catch(() => {
+                                      alert('Failed to load prediction details. Please try again.')
+                                    })
                                 }}
                                 style={{
                                   padding: '5px 10px',

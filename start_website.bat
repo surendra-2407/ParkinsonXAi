@@ -21,10 +21,10 @@ if %errorlevel% neq 0 (
 )
 
 echo [1/3] Starting FastAPI Backend on port 8000...
-start "ParkinsonXAI Backend" cmd /k "cd /d %REPO%\backend && "%PY_CMD%" -m uvicorn main:app --host 0.0.0.0 --port 8000"
+start "ParkinsonXAI Backend" cmd /k cd /d "%REPO%\backend" ^&^& "%PY_CMD%" -m uvicorn main:app --host 0.0.0.0 --port 8000
 
 echo [2/3] Starting Vite Frontend on port 5173...
-start "ParkinsonXAI Frontend" cmd /k "cd /d %REPO%\frontend && npm run dev"
+start "ParkinsonXAI Frontend" cmd /k cd /d "%REPO%\frontend" ^&^& npm run dev
 
 echo [3/3] Opening browser at http://localhost:5173...
 timeout /t 4 >nul

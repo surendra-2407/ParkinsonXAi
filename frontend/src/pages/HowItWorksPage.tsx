@@ -229,7 +229,7 @@ export default function HowItWorksPage() {
             and how SHAP explains each prediction.
           </p>
           <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
-            <button id="try-analysis-btn" className="btn-primary" onClick={() => navigate('/')}>
+            <button id="try-analysis-btn" className="btn-primary" onClick={() => navigate('/analyze')}>
               🎙️ Try Live Analysis
             </button>
             <button id="view-dashboard-btn" className="btn-secondary" onClick={() => navigate('/dashboard')}>

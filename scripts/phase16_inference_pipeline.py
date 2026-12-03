@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ParkinsonXAI — Inference Pipeline
+ParkinsonXAI â€” Inference Pipeline
 Accepts a voice recording and returns:
   1. PD Detection: Healthy / Parkinson's
   2. If Parkinson's: motor_UPDRS + total_UPDRS prediction
@@ -156,7 +156,7 @@ def run_inference(wav_path: str) -> dict:
     feat_vector = np.array([[raw_feats.get(f, 0.0) for f in features_for_detection]])
     feat_vector = np.nan_to_num(feat_vector, nan=0.0, posinf=0.0, neginf=0.0)
 
-    # Step 3: Preprocess (using saved scaler — do NOT refit)
+    # Step 3: Preprocess (using saved scaler â€” do NOT refit)
     feat_vector_imp = detection_imputer.transform(feat_vector)
     feat_vector_sc = detection_scaler.transform(feat_vector_imp)
 
@@ -206,7 +206,7 @@ def run_inference(wav_path: str) -> dict:
         result["severity"] = None
         print("  No severity prediction (Healthy detected)")
 
-    # Step 6: SHAP explanation (optional — loads saved SHAP values if available)
+    # Step 6: SHAP explanation (optional â€” loads saved SHAP values if available)
     result["disclaimer"] = (
         "This system is a RESEARCH PROTOTYPE and decision-support tool. "
         "It is NOT a replacement for qualified medical professional assessment."

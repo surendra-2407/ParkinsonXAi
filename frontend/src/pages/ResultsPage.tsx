@@ -25,7 +25,7 @@ export default function ResultsPage() {
         <div className="container text-center" style={{ paddingTop: 80 }}>
           <div style={{ fontSize: '3rem', marginBottom: 16 }}>🎙️</div>
           <p style={{ fontSize: '1.1rem', color: 'var(--text-muted)' }}>No results to display.</p>
-          <button className="btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/')}>
+          <button className="btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/analyze')}>
             Go to Analysis
           </button>
         </div>
@@ -85,7 +85,7 @@ export default function ResultsPage() {
             >
               📖 Jump to Plain-Language Explanation
             </button>
-            <button className="btn-secondary" onClick={() => navigate('/')}>← New Analysis</button>
+            <button className="btn-secondary" onClick={() => navigate('/analyze')}>← New Analysis</button>
           </div>
         </div>
 
