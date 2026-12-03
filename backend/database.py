@@ -75,6 +75,14 @@ async def _create_indexes() -> None:
         IndexModel([("created_at", DESCENDING)], name="idx_user_created_at"),
     ])
 
+    # ── logins collection ───────────────────────────────────────────────
+    logins_col = db["logins"]
+    await logins_col.create_indexes([
+        IndexModel([("timestamp", DESCENDING)], name="idx_login_timestamp_desc"),
+        IndexModel([("email", ASCENDING)], name="idx_login_email"),
+        IndexModel([("status", ASCENDING)], name="idx_login_status"),
+    ])
+
     logger.info("MongoDB indexes ensured for all collections.")
 
 
@@ -110,3 +118,9 @@ def get_users_col():
     if db is None:
         return None
     return db["users"]
+
+
+def get_logins_col():
+    if db is None:
+        return None
+    return db["logins"]

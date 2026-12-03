@@ -163,6 +163,19 @@ export interface AuthResponseDTO {
   token: string
 }
 
+export interface LoginLogItem {
+  id: string
+  user_id?: string | null
+  email: string
+  name?: string | null
+  role?: string | null
+  login_type: string
+  status: 'success' | 'failed'
+  reason?: string | null
+  ip_address?: string | null
+  timestamp: string
+}
+
 export const parkinsonApi = {
   health: () => api.get('/health'),
 
@@ -177,6 +190,9 @@ export const parkinsonApi = {
 
   authVerify: (token: string) =>
     api.post<AuthUserDTO>('/auth/verify', { token }),
+
+  authLogins: (limit = 50) =>
+    api.get<{ total: number; items: LoginLogItem[] }>('/auth/logins', { params: { limit } }),
 
   predict: (file: File, sessionId?: string) => {
     const fd = new FormData()

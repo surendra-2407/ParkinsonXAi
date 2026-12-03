@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { parkinsonApi } from '../api/parkinsonApi'
-import type { HistoryItem, StatsResponse } from '../api/parkinsonApi'
+import type { HistoryItem, StatsResponse, LoginLogItem } from '../api/parkinsonApi'
 import { jsPDF } from 'jspdf'
 
 interface FilteredHistoryResponse {
@@ -19,6 +19,8 @@ export default function AdminDashboardPage() {
 
   const [data, setData] = useState<FilteredHistoryResponse | null>(null)
   const [stats, setStats] = useState<StatsResponse | null>(null)
+  const [loginLogs, setLoginLogs] = useState<LoginLogItem[]>([])
+  const [loginTotal, setLoginTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -47,10 +49,15 @@ export default function AdminDashboardPage() {
         label: labelFilter || undefined,
       }),
       parkinsonApi.stats().catch(() => null),
+      parkinsonApi.authLogins(30).catch(() => null),
     ])
-      .then(([histRes, statsRes]) => {
+      .then(([histRes, statsRes, loginsRes]) => {
         setData(histRes.data as FilteredHistoryResponse)
         if (statsRes?.data) setStats(statsRes.data)
+        if (loginsRes?.data) {
+          setLoginLogs(loginsRes.data.items || [])
+          setLoginTotal(loginsRes.data.total || 0)
+        }
         setError(null)
       })
       .catch(e => setError(e.message || 'Failed to connect to database or fetch records.'))
@@ -747,6 +754,78 @@ export default function AdminDashboardPage() {
                 </div>
               )}
             </>
+          )}
+        </div>
+
+        {/* MongoDB Login Activity Logs */}
+        <div className="glass-card" style={{ padding: '24px', marginTop: 24, overflow: 'hidden' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <h2 style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
+                🔐 MongoDB Login Activity Logs
+              </h2>
+              <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
+                Stored in MongoDB collection <code style={{ color: 'var(--text-accent)' }}>parkinson_xai.logins</code> ({loginTotal} total events)
+              </p>
+            </div>
+          </div>
+
+          {loginLogs.length === 0 ? (
+            <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.86rem' }}>
+              No login events recorded yet. Sign in or register to view live MongoDB login logs.
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="data-table" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>Email</th>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>Role</th>
+                    <th>Status</th>
+                    <th>Details</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {loginLogs.map(log => {
+                    const isSuccess = log.status === 'success'
+                    const dt = new Date(log.timestamp)
+                    return (
+                      <tr key={log.id}>
+                        <td style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                          {log.email}
+                        </td>
+                        <td style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                          {log.name || '—'}
+                        </td>
+                        <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                          {log.login_type}
+                        </td>
+                        <td style={{ fontSize: '0.78rem', color: log.role === 'admin' ? '#a855f7' : 'var(--text-secondary)', fontWeight: log.role === 'admin' ? 700 : 500 }}>
+                          {log.role || '—'}
+                        </td>
+                        <td>
+                          <span
+                            className={`badge ${isSuccess ? 'badge-healthy' : 'badge-parkinson'}`}
+                            style={{ fontSize: '0.7rem', fontWeight: 700 }}
+                          >
+                            {isSuccess ? 'SUCCESS' : 'FAILED'}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                          {log.reason || 'Verified'}
+                        </td>
+                        <td style={{ fontSize: '0.75rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                          {dt.toLocaleDateString()} {dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       </div>

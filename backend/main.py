@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pymongo.errors import DuplicateKeyError
@@ -261,8 +261,42 @@ async def health_check():
 
 # ── Authentication Endpoints (MongoDB-backed) ─────────────────────────────────
 
+async def _record_login_event(
+    email: str,
+    login_type: str,
+    status: str,
+    request: Optional[Request] = None,
+    user_id: Optional[str] = None,
+    name: Optional[str] = None,
+    role: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> None:
+    """Persist every login/registration attempt to the MongoDB 'logins' collection."""
+    col = db_module.get_logins_col()
+    if col is None:
+        return
+    try:
+        ip = request.client.host if request and request.client else None
+        ua = request.headers.get("user-agent") if request else None
+        await col.insert_one({
+            "_id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "email": email,
+            "name": name,
+            "role": role,
+            "login_type": login_type,
+            "status": status,
+            "reason": reason,
+            "ip_address": ip,
+            "user_agent": ua,
+            "timestamp": datetime.now(timezone.utc),
+        })
+    except Exception as e:
+        logger.warning(f"Failed to save login event to MongoDB: {e}")
+
+
 @app.post("/api/auth/register", response_model=sc.AuthResponse, tags=["Auth"])
-async def auth_register(payload: sc.RegisterRequest):
+async def auth_register(payload: sc.RegisterRequest, request: Request):
     """Create a new user account stored in MongoDB with a salted password hash."""
     name = (payload.name or "").strip()
     clean_email = (payload.email or "").strip().lower()
@@ -299,11 +333,22 @@ async def auth_register(payload: sc.RegisterRequest):
         "salt": salt,
         "created_at": now,
         "last_login": now,
+        "login_count": 1,
     }
     try:
         await col.insert_one(doc)
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+
+    await _record_login_event(
+        email=clean_email,
+        login_type="register",
+        status="success",
+        request=request,
+        user_id=user_id,
+        name=name,
+        role="user",
+    )
 
     user_obj = _serialize_auth_user(doc)
     token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
@@ -311,7 +356,7 @@ async def auth_register(payload: sc.RegisterRequest):
 
 
 @app.post("/api/auth/login", response_model=sc.AuthResponse, tags=["Auth"])
-async def auth_login(payload: sc.LoginRequest):
+async def auth_login(payload: sc.LoginRequest, request: Request):
     """Authenticate an existing account against MongoDB users collection."""
     clean_email = (payload.email or "").strip().lower()
     password = payload.password or ""
@@ -325,16 +370,45 @@ async def auth_login(payload: sc.LoginRequest):
 
     doc = await col.find_one({"email": clean_email})
     if not doc:
+        await _record_login_event(
+            email=clean_email,
+            login_type="user_login",
+            status="failed",
+            request=request,
+            reason="Account not found",
+        )
         raise HTTPException(
             status_code=401,
             detail="No account found with this email. Please create an account first.",
         )
 
     if not _verify_password(password, doc.get("password_hash", ""), doc.get("salt", "")):
+        await _record_login_event(
+            email=clean_email,
+            login_type="user_login",
+            status="failed",
+            request=request,
+            user_id=str(doc["_id"]),
+            name=doc.get("name"),
+            role=doc.get("role", "user"),
+            reason="Invalid password",
+        )
         raise HTTPException(status_code=401, detail="Invalid email or password. Please try again.")
 
     now = datetime.now(timezone.utc)
-    await col.update_one({"_id": doc["_id"]}, {"$set": {"last_login": now}})
+    await col.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"last_login": now}, "$inc": {"login_count": 1}},
+    )
+    await _record_login_event(
+        email=clean_email,
+        login_type="user_login",
+        status="success",
+        request=request,
+        user_id=str(doc["_id"]),
+        name=doc.get("name"),
+        role=doc.get("role", "user"),
+    )
 
     user_obj = _serialize_auth_user(doc)
     token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
@@ -342,12 +416,19 @@ async def auth_login(payload: sc.LoginRequest):
 
 
 @app.post("/api/auth/admin-login", response_model=sc.AuthResponse, tags=["Auth"])
-async def auth_admin_login(payload: sc.LoginRequest):
+async def auth_admin_login(payload: sc.LoginRequest, request: Request):
     """Strictly authenticate the authorized administrator account."""
     clean_email = (payload.email or "").strip().lower()
     password = payload.password or ""
 
     if clean_email != ADMIN_EMAIL.lower():
+        await _record_login_event(
+            email=clean_email,
+            login_type="admin_login",
+            status="failed",
+            request=request,
+            reason="Unauthorized admin email",
+        )
         raise HTTPException(status_code=401, detail="Access denied. Invalid administrator credentials.")
 
     col = db_module.get_users_col()
@@ -356,17 +437,72 @@ async def auth_admin_login(payload: sc.LoginRequest):
 
     doc = await col.find_one({"email": ADMIN_EMAIL})
     if not doc or doc.get("role") != "admin":
+        await _record_login_event(
+            email=clean_email,
+            login_type="admin_login",
+            status="failed",
+            request=request,
+            reason="Administrator account not configured",
+        )
         raise HTTPException(status_code=401, detail="Access denied. Administrator account not configured.")
 
     if not _verify_password(password, doc.get("password_hash", ""), doc.get("salt", "")):
+        await _record_login_event(
+            email=clean_email,
+            login_type="admin_login",
+            status="failed",
+            request=request,
+            user_id=str(doc["_id"]),
+            name=doc.get("name"),
+            role="admin",
+            reason="Invalid admin password",
+        )
         raise HTTPException(status_code=401, detail="Access denied. Invalid administrator credentials.")
 
     now = datetime.now(timezone.utc)
-    await col.update_one({"_id": doc["_id"]}, {"$set": {"last_login": now}})
+    await col.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"last_login": now}, "$inc": {"login_count": 1}},
+    )
+    await _record_login_event(
+        email=clean_email,
+        login_type="admin_login",
+        status="success",
+        request=request,
+        user_id=str(doc["_id"]),
+        name=doc.get("name"),
+        role="admin",
+    )
 
     user_obj = _serialize_auth_user(doc)
     token = _create_auth_token(user_obj.id, user_obj.email, user_obj.role)
     return sc.AuthResponse(user=user_obj, token=token)
+
+
+@app.get("/api/auth/logins", tags=["Auth"])
+async def list_login_logs(limit: int = 50):
+    """List login audit events stored in the MongoDB 'logins' collection (newest first)."""
+    col = db_module.get_logins_col()
+    if col is None:
+        return {"total": 0, "items": []}
+    limit = min(200, max(1, limit))
+    total = await col.count_documents({})
+    items = []
+    async for doc in col.find({}).sort("timestamp", -1).limit(limit):
+        ts = doc.get("timestamp")
+        items.append({
+            "id": str(doc["_id"]),
+            "user_id": doc.get("user_id"),
+            "email": doc.get("email"),
+            "name": doc.get("name"),
+            "role": doc.get("role"),
+            "login_type": doc.get("login_type"),
+            "status": doc.get("status"),
+            "reason": doc.get("reason"),
+            "ip_address": doc.get("ip_address"),
+            "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+        })
+    return {"total": total, "items": items}
 
 
 @app.post("/api/auth/verify", response_model=sc.AuthUser, tags=["Auth"])
