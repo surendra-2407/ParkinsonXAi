@@ -1,8 +1,10 @@
 """
 database.py — Async MongoDB connection manager using Motor.
-Connects once at FastAPI startup, exposes db collections globally.
+Connects at FastAPI startup and supports automatic lazy reconnection
+if an initial startup connection encounters a transient network/DNS delay.
 """
 
+import asyncio
 import logging
 from typing import Optional
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
@@ -14,31 +16,75 @@ logger = logging.getLogger(__name__)
 client: Optional[AsyncIOMotorClient] = None
 db: Optional[AsyncIOMotorDatabase] = None
 
+# Saved config for lazy reconnect
+_mongo_url: str = ""
+_db_name: str = "parkinson_xai"
+_connect_lock: Optional[asyncio.Lock] = None
+
+
+def configure_db(mongo_url: str, db_name: str = "parkinson_xai") -> None:
+    """Store MongoDB configuration so lazy reconnection can recover after transient errors."""
+    global _mongo_url, _db_name
+    _mongo_url = (mongo_url or "").strip()
+    _db_name = db_name or "parkinson_xai"
+
 
 async def connect_db(mongo_url: str, db_name: str = "parkinson_xai") -> None:
     """Initialize Motor client and create all indexes."""
     global client, db
 
+    configure_db(mongo_url, db_name)
     logger.info("Connecting to MongoDB...")
-    client = AsyncIOMotorClient(
-        mongo_url,
-        serverSelectionTimeoutMS=5000,
-        connectTimeoutMS=5000,
+    new_client = AsyncIOMotorClient(
+        _mongo_url,
+        serverSelectionTimeoutMS=15000,
+        connectTimeoutMS=15000,
+        socketTimeoutMS=20000,
     )
 
-    # Ping to verify connection
-    await client.admin.command("ping")
-    db = client[db_name]
-    logger.info(f"Connected to MongoDB — database: '{db_name}'")
+    try:
+        # Ping to verify connection before exposing client/db globally
+        await new_client.admin.command("ping")
+        if client is not None:
+            client.close()
+        client = new_client
+        db = client[_db_name]
+        logger.info(f"Connected to MongoDB — database: '{_db_name}'")
+        await _create_indexes()
+    except Exception:
+        new_client.close()
+        raise
 
-    await _create_indexes()
+
+async def ensure_connected() -> bool:
+    """Return True if connected, or attempt to reconnect once if configured."""
+    global _connect_lock
+    if db is not None:
+        return True
+    if not _mongo_url or _mongo_url == "PASTE_YOUR_MONGODB_ATLAS_URL_HERE":
+        return False
+
+    if _connect_lock is None:
+        _connect_lock = asyncio.Lock()
+
+    async with _connect_lock:
+        if db is not None:
+            return True
+        try:
+            await connect_db(_mongo_url, _db_name)
+            return db is not None
+        except Exception as e:
+            logger.warning(f"MongoDB lazy reconnect failed: {type(e).__name__}: {e}")
+            return False
 
 
 async def close_db() -> None:
     """Close Motor client on shutdown."""
-    global client
+    global client, db
     if client:
         client.close()
+        client = None
+        db = None
         logger.info("MongoDB connection closed.")
 
 

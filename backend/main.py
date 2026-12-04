@@ -16,6 +16,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -24,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pymongo.errors import DuplicateKeyError
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 import database as db_module
 import inference as inf
@@ -112,8 +113,12 @@ def _serialize_auth_user(doc: dict) -> sc.AuthUser:
     )
 
 
+_admin_synced = False
+
+
 async def _ensure_admin_user() -> None:
     """Ensure the authorized administrator account exists in MongoDB with current credentials."""
+    global _admin_synced
     col = db_module.get_users_col()
     if col is None:
         return
@@ -138,9 +143,18 @@ async def _ensure_admin_user() -> None:
             },
             upsert=True,
         )
+        _admin_synced = True
         logger.info("Administrator account synced in MongoDB ✓")
     except Exception as e:
         logger.warning(f"Failed to sync admin user in MongoDB: {e}")
+
+
+async def _ensure_db_ready() -> bool:
+    """Ensure MongoDB is connected (lazy reconnect on transient startup failure) and admin synced."""
+    ok = await db_module.ensure_connected()
+    if ok and not _admin_synced:
+        await _ensure_admin_user()
+    return ok
 
 # SHAP snapshot — key features to store
 SNAPSHOT_KEYS = [
@@ -164,14 +178,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Model loading failed: {e}")
 
-    # Connect to MongoDB
+    # Connect to MongoDB (with startup retry + lazy reconnect fallback)
     if MONGO_URL and MONGO_URL != "PASTE_YOUR_MONGODB_ATLAS_URL_HERE":
-        try:
-            await db_module.connect_db(MONGO_URL, DB_NAME)
-            logger.info("MongoDB connected ✓")
-            await _ensure_admin_user()
-        except Exception as e:
-            logger.error(f"MongoDB connection failed (running without DB): {e}")
+        db_module.configure_db(MONGO_URL, DB_NAME)
+        for attempt in range(2):
+            try:
+                await db_module.connect_db(MONGO_URL, DB_NAME)
+                logger.info("MongoDB connected ✓")
+                await _ensure_admin_user()
+                break
+            except Exception as e:
+                logger.error(f"MongoDB connection attempt {attempt + 1} failed: {e}")
     else:
         logger.warning("No MONGODB_URL set — running without database persistence.")
 
@@ -214,6 +231,7 @@ app.add_middleware(
 
 async def _save_prediction(doc: dict) -> None:
     """Save prediction document to MongoDB (no-op if DB not connected)."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is not None:
         try:
@@ -223,6 +241,7 @@ async def _save_prediction(doc: dict) -> None:
 
 
 async def _upsert_session(session_id: str) -> None:
+    await _ensure_db_ready()
     col = db_module.get_sessions_col()
     if col is None:
         return
@@ -250,6 +269,7 @@ def _validate_wav(file: UploadFile) -> None:
 @app.get("/api/health", response_model=sc.HealthResponse, tags=["System"])
 async def health_check():
     """Health check — verifies server, DB, and model status."""
+    await _ensure_db_ready()
     db_status = "connected" if db_module.db is not None else "disconnected"
     return sc.HealthResponse(
         status="ok",
@@ -312,6 +332,7 @@ async def auth_register(payload: sc.RegisterRequest, request: Request):
     if clean_email == ADMIN_EMAIL.lower():
         raise HTTPException(status_code=403, detail="This email is reserved for system administration.")
 
+    await _ensure_db_ready()
     col = db_module.get_users_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database is unavailable. Cannot create account right now.")
@@ -364,6 +385,7 @@ async def auth_login(payload: sc.LoginRequest, request: Request):
     if not clean_email or not password:
         raise HTTPException(status_code=400, detail="Please enter both email and password.")
 
+    await _ensure_db_ready()
     col = db_module.get_users_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database is unavailable. Cannot verify account credentials.")
@@ -431,6 +453,7 @@ async def auth_admin_login(payload: sc.LoginRequest, request: Request):
         )
         raise HTTPException(status_code=401, detail="Access denied. Invalid administrator credentials.")
 
+    await _ensure_db_ready()
     col = db_module.get_users_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database is unavailable. Cannot verify administrator credentials.")
@@ -482,6 +505,7 @@ async def auth_admin_login(payload: sc.LoginRequest, request: Request):
 @app.get("/api/auth/logins", tags=["Auth"])
 async def list_login_logs(limit: int = 50):
     """List login audit events stored in the MongoDB 'logins' collection (newest first)."""
+    await _ensure_db_ready()
     col = db_module.get_logins_col()
     if col is None:
         return {"total": 0, "items": []}
@@ -512,6 +536,7 @@ async def auth_verify(payload: sc.VerifyTokenRequest):
     if not decoded:
         raise HTTPException(status_code=401, detail="Invalid or expired session.")
 
+    await _ensure_db_ready()
     col = db_module.get_users_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database unavailable.")
@@ -826,6 +851,7 @@ async def get_dashboard():
     ]
 
     # Live stats from MongoDB
+    await _ensure_db_ready()
     live_stats = sc.LiveStats(total_predictions=0, parkinson_count=0, healthy_count=0, avg_confidence=0.0)
     col = db_module.get_predictions_col()
     if col is not None:
@@ -872,6 +898,7 @@ async def get_dashboard():
 @app.get("/api/history", response_model=sc.HistoryResponse, tags=["Analytics"])
 async def get_history(page: int = 1, page_size: int = 10):
     """Paginated prediction history from MongoDB."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         return sc.HistoryResponse(items=[], total=0, page=page, page_size=page_size, total_pages=0)
@@ -924,6 +951,7 @@ async def get_history(page: int = 1, page_size: int = 10):
 @app.get("/api/stats", response_model=sc.StatsResponse, tags=["Analytics"])
 async def get_stats():
     """Live aggregate statistics from MongoDB."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         return sc.StatsResponse(
@@ -976,6 +1004,7 @@ def _prediction_id_query(prediction_id: str) -> dict:
 @app.get("/api/shap-plot/{prediction_id}", tags=["Analytics"])
 async def get_shap_plot(prediction_id: str):
     """Return the stored SHAP plot PNG for a given prediction_id."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
@@ -998,6 +1027,7 @@ async def get_shap_plot(prediction_id: str):
 @app.get("/api/history/detail/{prediction_id}", tags=["Analytics"])
 async def get_prediction_detail(prediction_id: str):
     """Return full prediction document by ID."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
@@ -1014,6 +1044,7 @@ async def get_prediction_detail(prediction_id: str):
 @app.delete("/api/history/{prediction_id}", tags=["Analytics"])
 async def delete_prediction(prediction_id: str):
     """Delete a prediction record from MongoDB."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
@@ -1027,6 +1058,7 @@ async def delete_prediction(prediction_id: str):
 @app.post("/api/history/delete-batch", tags=["Analytics"])
 async def delete_predictions_batch(payload: dict):
     """Delete multiple prediction records from MongoDB."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
@@ -1057,6 +1089,7 @@ async def get_history_filtered(
     date_to: Optional[str] = None,
 ):
     """Paginated history with search (filename), label filter, and date range."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 0}
@@ -1131,6 +1164,7 @@ async def get_history_filtered(
 @app.get("/api/activity", tags=["Analytics"])
 async def get_activity(days: int = 30):
     """Return daily prediction counts for the past N days (for activity chart)."""
+    await _ensure_db_ready()
     col = db_module.get_predictions_col()
     if col is None:
         return {"activity": []}
