@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect } from 'react'
-import { blobToWav } from '../utils/wavEncoder'
+import { blobToWav, encodePcmToWavFile } from '../utils/wavEncoder'
 
 interface LiveRecorderProps {
   onRecording: (file: File) => void
@@ -17,6 +17,10 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const chunksRef = useRef<Blob[]>([])
+  const pcmChunksRef = useRef<Float32Array[]>([])
+  const sampleRateRef = useRef<number>(44100)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const processorRef = useRef<ScriptProcessorNode | null>(null)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const animFrameRef = useRef<number>(0)
   const analyserRef = useRef<AnalyserNode | null>(null)
@@ -27,7 +31,9 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
     return () => {
       if (timerRef.current) clearInterval(timerRef.current)
       cancelAnimationFrame(animFrameRef.current)
+      processorRef.current?.disconnect()
       streamRef.current?.getTracks().forEach(t => t.stop())
+      audioCtxRef.current?.close().catch(() => {})
       if (audioUrl) URL.revokeObjectURL(audioUrl)
     }
   }, [audioUrl])
@@ -40,81 +46,155 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
     animFrameRef.current = requestAnimationFrame(drawWaveform)
   }
 
+  function cleanupAudioNodes() {
+    cancelAnimationFrame(animFrameRef.current)
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null
+      processorRef.current.disconnect()
+      processorRef.current = null
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop())
+      streamRef.current = null
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {})
+      audioCtxRef.current = null
+    }
+  }
+
+  async function finalizeRecording(mimeType: string) {
+    setRecState('converting')
+    try {
+      let wavFile: File
+      if (pcmChunksRef.current.length > 0) {
+        // Primary path: direct raw PCM capture -> 22,050 Hz WAV (bypasses WebM decodeAudioData bugs)
+        wavFile = encodePcmToWavFile(pcmChunksRef.current, sampleRateRef.current)
+      } else {
+        // Fallback path: decode MediaRecorder blob
+        const rawBlob = new Blob(chunksRef.current, { type: mimeType })
+        wavFile = await blobToWav(rawBlob)
+      }
+
+      const url = URL.createObjectURL(wavFile)
+      setAudioUrl(url)
+      setRecState('done')
+      onRecording(wavFile)
+    } catch (convErr: any) {
+      setError(`Audio conversion failed: ${convErr?.message || 'Unable to process microphone audio'}`)
+      setRecState('idle')
+    }
+  }
+
   async function startRecording() {
     setError(null)
-    setAudioUrl(null)
+    if (audioUrl) {
+      URL.revokeObjectURL(audioUrl)
+      setAudioUrl(null)
+    }
     chunksRef.current = []
+    pcmChunksRef.current = []
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Microphone recording is not supported in this browser or non-HTTPS context.')
+      return
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { sampleRate: 22050, channelCount: 1, echoCancellation: true }
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       })
       streamRef.current = stream
 
-      // Live waveform via Web Audio API
+      // Capture raw PCM directly via Web Audio API + drive live waveform
       const audioCtx = new AudioContext()
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume()
+      }
+      audioCtxRef.current = audioCtx
+      sampleRateRef.current = audioCtx.sampleRate
+
       const source = audioCtx.createMediaStreamSource(stream)
       const analyser = audioCtx.createAnalyser()
       analyser.fftSize = 64
       source.connect(analyser)
       analyserRef.current = analyser
+
+      // Capture raw mono Float32 samples through a 0-gain silent output node
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1)
+      const silentGain = audioCtx.createGain()
+      silentGain.gain.value = 0
+      processor.onaudioprocess = e => {
+        const input = e.inputBuffer.getChannelData(0)
+        pcmChunksRef.current.push(new Float32Array(input))
+      }
+      source.connect(processor)
+      processor.connect(silentGain)
+      silentGain.connect(audioCtx.destination)
+      processorRef.current = processor
+
       drawWaveform()
 
-      // Choose best available format
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      // Keep MediaRecorder as a secondary backup
+      const mimeType = typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+        : typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
         ? 'audio/ogg;codecs=opus'
         : 'audio/webm'
 
-      const mr = new MediaRecorder(stream, { mimeType })
-      mediaRecorderRef.current = mr
-
-      mr.ondataavailable = e => { if (e.data.size > 0) chunksRef.current.push(e.data) }
-      mr.onstop = async () => {
-        cancelAnimationFrame(animFrameRef.current)
-        stream.getTracks().forEach(t => t.stop())
-        audioCtx.close()
-
-        const rawBlob = new Blob(chunksRef.current, { type: mimeType })
-        // Show preview of raw recording immediately
-        const url = URL.createObjectURL(rawBlob)
-        setAudioUrl(url)
-        setRecState('converting')
-
-        // Convert WebM/OGG → WAV (16-bit PCM 22050 Hz) in the browser
-        // so the backend's soundfile parser can read it without ffmpeg
+      if (typeof MediaRecorder !== 'undefined') {
         try {
-          const wavFile = await blobToWav(rawBlob)
-          setRecState('done')
-          onRecording(wavFile)
-        } catch (convErr: any) {
-          setError(`Audio conversion failed: ${convErr.message}`)
-          setRecState('idle')
+          const mr = new MediaRecorder(stream, { mimeType })
+          mediaRecorderRef.current = mr
+          mr.ondataavailable = e => {
+            if (e.data.size > 0) chunksRef.current.push(e.data)
+          }
+          mr.onstop = async () => {
+            cleanupAudioNodes()
+            await finalizeRecording(mimeType)
+          }
+          mr.start(250)
+        } catch {
+          mediaRecorderRef.current = null
         }
       }
 
-      mr.start(100) // collect chunks every 100ms
       setRecState('recording')
       setSeconds(0)
       timerRef.current = setInterval(() => setSeconds(s => s + 1), 1000)
-
     } catch (err: any) {
-      setError(err.message?.includes('Permission')
-        ? 'Microphone permission denied. Please allow access.'
-        : `Microphone error: ${err.message}`)
+      cleanupAudioNodes()
+      setError(err?.message?.includes('Permission') || err?.name === 'NotAllowedError'
+        ? 'Microphone permission denied. Please allow microphone access.'
+        : `Microphone error: ${err?.message || 'Could not access microphone'}`)
     }
   }
 
   function stopRecording() {
-    if (timerRef.current) clearInterval(timerRef.current)
-    mediaRecorderRef.current?.stop()
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    } else {
+      cleanupAudioNodes()
+      void finalizeRecording('audio/webm')
+    }
   }
 
   function reset() {
     setRecState('idle')
     setSeconds(0)
-    setAudioUrl(null)
+    setError(null)
+    if (audioUrl) {
+      URL.revokeObjectURL(audioUrl)
+      setAudioUrl(null)
+    }
     setAnalyserData(new Uint8Array(32))
   }
 
@@ -143,7 +223,7 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
               ? '#10b981'
               : recState === 'converting'
               ? '#f59e0b'
-              : 'rgba(255,255,255,0.1)',
+              : 'var(--border-hover)',
             transition: recState === 'recording' ? 'height 0.1s ease' : 'height 0.4s ease',
           }} />
         ))}
@@ -174,14 +254,9 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
         <div style={{ marginBottom: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, marginBottom: 8 }}>
             <div className="spinner" style={{ width: 18, height: 18, borderWidth: 2, borderTopColor: '#f59e0b' }} />
-            <span style={{ color: '#f59e0b', fontWeight: 600, fontSize: '0.9rem' }}>Converting to WAV...</span>
+            <span style={{ color: '#f59e0b', fontWeight: 600, fontSize: '0.9rem' }}>Preparing WAV...</span>
           </div>
           <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Encoding audio for analysis</p>
-          {audioUrl && (
-            <audio controls src={audioUrl}
-              style={{ width: '100%', maxWidth: 340, marginTop: 10, filter: 'invert(1) hue-rotate(180deg)', borderRadius: 8 }}
-            />
-          )}
         </div>
       )}
 
@@ -197,7 +272,6 @@ export default function LiveRecorder({ onRecording, disabled }: LiveRecorderProp
               src={audioUrl}
               style={{
                 width: '100%', maxWidth: 340,
-                filter: 'invert(1) hue-rotate(180deg)',
                 borderRadius: 8,
               }}
             />

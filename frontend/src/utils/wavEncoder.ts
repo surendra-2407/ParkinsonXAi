@@ -1,23 +1,67 @@
 /**
  * wavEncoder.ts
- * Converts a browser AudioBuffer to a WAV Blob (PCM 16-bit mono, 22050 Hz).
- * No external dependencies — pure Web Audio API.
+ * Converts raw Web Audio PCM samples or browser audio blobs into a valid
+ * 16-bit mono PCM WAV File (22050 Hz) with zero external dependencies.
  */
 
+const TARGET_SAMPLE_RATE = 22050
+
+function resampleLinear(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
+  if (fromRate === toRate || samples.length === 0) return samples
+  const ratio = fromRate / toRate
+  const newLength = Math.max(1, Math.round(samples.length / ratio))
+  const result = new Float32Array(newLength)
+  for (let i = 0; i < newLength; i++) {
+    const pos = i * ratio
+    const idx = Math.floor(pos)
+    const frac = pos - idx
+    const s0 = samples[idx] ?? 0
+    const s1 = samples[Math.min(idx + 1, samples.length - 1)] ?? s0
+    result[i] = s0 + (s1 - s0) * frac
+  }
+  return result
+}
+
+export function encodePcmToWavFile(
+  chunks: Float32Array[],
+  inputSampleRate: number,
+  filename = 'live_recording.wav',
+): File {
+  const totalLength = chunks.reduce((sum, c) => sum + c.length, 0)
+  if (totalLength === 0) {
+    throw new Error('No microphone audio samples were captured.')
+  }
+
+  const merged = new Float32Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+
+  const resampled = resampleLinear(merged, inputSampleRate, TARGET_SAMPLE_RATE)
+  const wavBlob = encodeWav(resampled, TARGET_SAMPLE_RATE)
+  return new File([wavBlob], filename, { type: 'audio/wav' })
+}
+
 export async function blobToWav(blob: Blob): Promise<File> {
-  // Decode the browser audio blob (WebM/OGG/MP3/WAV) to raw PCM
+  if (blob.size === 0) {
+    throw new Error('Recorded audio blob is empty.')
+  }
+
+  // Decode using native AudioContext sample rate (avoids EncodingError on Windows drivers)
   const arrayBuffer = await blob.arrayBuffer()
-  const audioCtx = new AudioContext({ sampleRate: 22050 })
+  const audioCtx = new AudioContext()
 
   let audioBuffer: AudioBuffer
   try {
     audioBuffer = await audioCtx.decodeAudioData(arrayBuffer)
   } catch (e) {
-    audioCtx.close()
+    await audioCtx.close().catch(() => {})
     throw new Error(`Cannot decode audio: ${e}`)
   }
 
-  // Mix down to mono (take channel 0 or average all channels)
+  // Mix down to mono
   let samples: Float32Array
   if (audioBuffer.numberOfChannels === 1) {
     samples = audioBuffer.getChannelData(0)
@@ -32,9 +76,11 @@ export async function blobToWav(blob: Blob): Promise<File> {
     }
   }
 
-  audioCtx.close()
+  const sourceRate = audioBuffer.sampleRate
+  await audioCtx.close().catch(() => {})
 
-  const wavBlob = encodeWav(samples, audioBuffer.sampleRate)
+  const resampled = resampleLinear(samples, sourceRate, TARGET_SAMPLE_RATE)
+  const wavBlob = encodeWav(resampled, TARGET_SAMPLE_RATE)
   return new File([wavBlob], 'live_recording.wav', { type: 'audio/wav' })
 }
 
